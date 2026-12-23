@@ -7,6 +7,8 @@ import os
 import re
 import warnings
 from binascii import Error as BinasciiError
+from collections import Counter
+from decimal import Decimal
 from functools import partial
 
 import frappe
@@ -56,6 +58,14 @@ from lms.lms.utils import (
 # .js, …) would otherwise be written to the public /files/ dir and served inline,
 # enabling stored XSS on the LMS origin. SVG is excluded (script-bearing).
 ALLOWED_DATAURL_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"}
+
+# The fuzzy scorer drops punctuation and barely notices a digit, so numbers are read apart from it.
+# "-" is a minus in "-5", "x = - 5" and "1e-5", not in "3-7" or "COVID-19".
+ANSWER_NUMBER_PATTERN = re.compile(
+	r"(?P<minus>(?:^|(?<=[^\w\s)])|(?<=\d[eE])) ?- ?|(?<=[^\W\d] )-)?"
+	r"(?:(?P<grouped>(?<!\d[.,])[1-9]\d{0,2}(?:[, ]\d{3})+(?!,?\d)(?:\.\d+)?)"
+	r"|(?P<plain>(?<!\d[.,])\d+[.,]\d+(?![.,]?\d)|(?<![\w.,])\.\d+|\d+))"
+)
 
 VIOLATION_EVENT_TYPES = {
 	"tab_switch",
@@ -893,9 +903,45 @@ def check_input_answers(question: str, answer: str):
 	question_details = frappe.db.get_value("LMS Question", question, QUESTION_POSSIBILITY_FIELDS, as_dict=1)
 	for field in QUESTION_POSSIBILITY_FIELDS:
 		possibility = question_details[field]
-		if possibility and fuzz.token_sort_ratio(possibility, answer) > 85:
+		if possibility and is_accepted_answer(possibility, answer):
 			return 1
 	return 0
+
+
+def is_accepted_answer(possibility: str, answer: str) -> bool:
+	"""Typos and word order are forgiven, a different number is not."""
+	possibility, answer = (
+		" ".join(text.replace("−", "-").replace("–", "-").split()) for text in (possibility, answer)
+	)
+	if not all(fuzz.utils.full_process(text, force_ascii=True) for text in (possibility, answer)):
+		# Nothing is left to score in an answer like ">=", so the symbols themselves must match.
+		return possibility.replace(" ", "").casefold() == answer.replace(" ", "").casefold()
+
+	return fuzz.token_sort_ratio(possibility, answer) > 85 and not has_different_number(possibility, answer)
+
+
+def has_different_number(possibility: str, answer: str) -> bool:
+	"""A number only one side has is left to the fuzzy score: the other may spell it out."""
+	expected, expected_digits = read_numbers(possibility)
+	given, given_digits = read_numbers(answer)
+	# The same digits in the same order cover "2,3" for "2, 3" and "1.000" for "1,000".
+	return expected_digits != given_digits and bool(expected - given) and bool(given - expected)
+
+
+def read_numbers(text: str) -> tuple[Counter, list[str]]:
+	"""The values in `text`, and its runs of digits as typed."""
+	values = Counter()
+	digits = []
+	for match in ANSWER_NUMBER_PATTERN.finditer(text):
+		sign = "-" if match["minus"] else ""
+		if match["grouped"]:
+			number = re.sub("[, ]", "", match["grouped"])
+		else:
+			number = match["plain"].replace(",", ".")
+		values[Decimal(sign + number)] += 1
+		first, *rest = re.findall(r"\.?\d+", match["grouped"] or match["plain"])
+		digits += [sign + first, *(run.lstrip(".") for run in rest)]
+	return values, digits
 
 
 @frappe.whitelist()

@@ -555,6 +555,76 @@ class TestInputAnswerScorer(unittest.TestCase):
 			with self.subTest(answer=answer):
 				self.assertEqual(lms_quiz.fuzz.token_sort_ratio(possibility, answer), score)
 
+	def is_accepted(self, possibility, answer):
+		from lms.lms.doctype.lms_quiz import lms_quiz
+
+		question = {**dict.fromkeys(lms_quiz.QUESTION_POSSIBILITY_FIELDS), "possibility_1": possibility}
+		with patch.object(lms_quiz, "frappe") as mock_frappe:
+			mock_frappe.db.get_value.return_value = question
+			return bool(lms_quiz.check_input_answers("QN", answer))
+
+	def test_a_different_number_is_not_a_typo(self):
+		cases = [
+			("10 mg", "100 mg"),
+			("0.5 mg", "0.05 mg"),
+			(".5 mg", ".05 mg"),
+			(".5 mg", "5 mg"),
+			("0,5 mg", "0,05 mg"),
+			("25 ml/hr", "125 ml/hr"),
+			("1000000", "10000000"),
+			("1,000 metres deep", "10,000 metres deep"),
+			("-5", "5"),
+			("x = -5", "x = 5"),
+			("1e-3", "1e3"),
+			("−5", "5"),
+			("between 10 and 20 mg", "between 10 and 200 mg"),
+			("answer 1", "answer 7"),
+		]
+		for possibility, answer in cases:
+			for expected, typed in ((possibility, answer), (answer, possibility)):
+				with self.subTest(expected=expected, typed=typed):
+					self.assertFalse(self.is_accepted(expected, typed))
+
+	def test_an_answer_of_symbols_needs_the_same_symbols(self):
+		for possibility, answer in [("<=", ">="), (">=", ""), ("½", "¼"), ("+", "-")]:
+			with self.subTest(expected=possibility, typed=answer):
+				self.assertFalse(self.is_accepted(possibility, answer))
+		self.assertTrue(self.is_accepted(">=", "> ="))
+
+	def test_the_same_number_written_differently_still_matches(self):
+		cases = [
+			("3 colors", "03 colors"),
+			("3 colors", "3 colrs"),
+			("0.5", "0,5"),
+			("1,000", "1.000"),
+			("1,000 metres above the sea", "1000 metres above the sea"),
+			("-5", "- 5"),
+			("-5", "−5"),
+			("+5", "5"),
+			("3-7", "3 - 7"),
+			("2, 3, 5", "2,3,5"),
+			("2,3", "2, 3"),
+			("2, 3, 5", "5, 3, 2"),
+			("12:30", "12.30"),
+			("COVID-19", "covid 19"),
+		]
+		for possibility, answer in cases:
+			with self.subTest(expected=possibility, typed=answer):
+				self.assertTrue(self.is_accepted(possibility, answer))
+
+	def test_words_keep_the_fuzzy_match(self):
+		cases = [
+			("photosynthesis", "photosynthsis", True),
+			("George Washington", "Washington George", True),
+			("three colours in the flag of the UK", "3 colours in the flag of the UK", True),
+			("World War 2", "World War II", True),
+			("photosynthesis", "respiration", False),
+			("photosynthesis", "", False),
+		]
+		for possibility, answer, accepted in cases:
+			with self.subTest(expected=possibility, typed=answer):
+				self.assertEqual(self.is_accepted(possibility, answer), accepted)
+
 	def test_importing_the_quiz_module_does_not_warn(self):
 		import lms
 
